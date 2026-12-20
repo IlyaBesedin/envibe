@@ -25,6 +25,7 @@ import {
   pickFirstString,
   getErrorMessage,
   readApiErrorMessage,
+  isJwtExpiringSoon,
 } from '../lib/utils';
 import RequestErrorMessage from '../components/RequestErrorMessage';
 import SignInForm from '../components/SignInForm';
@@ -41,12 +42,27 @@ const tokenStore = {
   refreshToken: '',
 };
 
+// `sessionExpired` is true only when Stack Auth definitively rejected the
+// refresh token (revoked / expired / missing). Network errors and 5xx are
+// transient and must NOT sign the user out.
 class TokenRefreshError extends Error {
-  constructor(message) {
+  constructor(message, { sessionExpired = false } = {}) {
     super(message);
     this.name = 'TokenRefreshError';
+    this.sessionExpired = sessionExpired;
   }
 }
+
+// Data API (PostgREST-compatible) answers 401 for an expired/invalid JWT;
+// 400 is kept because the app historically treated it as a token error.
+const AUTH_FAILURE_STATUSES = new Set([400, 401]);
+
+// Refresh slightly before the access token actually expires (Stack Auth
+// access tokens live ~10 minutes) so requests never go out with a stale token.
+const ACCESS_TOKEN_REFRESH_SKEW_SECONDS = 60;
+
+// Single in-flight refresh shared by all concurrent requests.
+let refreshInFlight = null;
 
 function setTokenStoreTokens(accessToken, refreshToken) {
   tokenStore.accessToken = accessToken ?? '';
@@ -69,7 +85,31 @@ export default function Home() {
     (async () => {
       try {
         const u = await stackClientApp.getUser({ or: 'return-null' });
-        if (!cancelled) setUser(u);
+        if (cancelled) return;
+        setUser(u);
+        // The Stack SDK keeps the long-lived session (refresh token cookie,
+        // valid ~1 year) and refreshes the access token itself. Sync our copy
+        // from it so a stale or missing localStorage copy can't log us out.
+        if (u && typeof u.getAuthJson === 'function') {
+          const auth = await u.getAuthJson();
+          if (!cancelled && auth?.accessToken && auth?.refreshToken) {
+            setTokenStoreTokens(auth.accessToken, auth.refreshToken);
+            setAccessToken(auth.accessToken);
+            setRefreshToken(auth.refreshToken);
+            safeStorage.set('AccessToken', auth.accessToken);
+            safeStorage.set('RefreshToken', auth.refreshToken);
+            const storedUserId = u.id || safeStorage.get('AuthUserId') || '';
+            if (storedUserId) {
+              setAuthUserId(storedUserId);
+              safeStorage.set('AuthUserId', storedUserId);
+            }
+            safeStorage.set(LOCAL_STORAGE_AUTH_KEY, JSON.stringify({
+              access_token: auth.accessToken,
+              refresh_token: auth.refreshToken,
+              user_id: storedUserId,
+            }));
+          }
+        }
       } catch (e) {
         if (!cancelled) setAuthError(e instanceof Error ? e.message : 'Auth error');
       } finally {
@@ -243,10 +283,10 @@ export default function Home() {
     setTokenStoreTokens(accessToken, refreshToken);
   }, [accessToken, refreshToken]);
 
-  const refreshAccessToken = useCallback(async () => {
+  const performTokenRefresh = useCallback(async () => {
     const currentRefreshToken = tokenStore.refreshToken || refreshToken;
     if (!currentRefreshToken) {
-      throw new TokenRefreshError('Missing refresh token');
+      throw new TokenRefreshError('Missing refresh token', { sessionExpired: true });
     }
 
     const headers = {
@@ -254,21 +294,30 @@ export default function Home() {
       'content-type': 'application/json',
       'x-stack-access-type': 'client',
       'x-stack-client-version': STACK_CLIENT_VERSION,
-      'x-stack-override-error-status': 'true',
       'x-stack-project-id': process.env.NEXT_PUBLIC_STACK_PROJECT_ID ?? '',
       'x-stack-publishable-client-key': process.env.NEXT_PUBLIC_STACK_PUBLISHABLE_CLIENT_KEY ?? '',
       'x-stack-refresh-token': currentRefreshToken,
       'x-stack-random-nonce': generateRandomNonce(),
     };
 
-    const response = await fetch(STACK_REFRESH_URL, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({}),
-    });
+    let response;
+    try {
+      response = await fetch(STACK_REFRESH_URL, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+    } catch (error) {
+      // Offline / flaky network (e.g. phone just woke up): keep the session.
+      throw new TokenRefreshError(`Failed to refresh token: ${getErrorMessage(error, 'network error')}`);
+    }
 
     if (!response.ok) {
-      throw new TokenRefreshError(`Failed to refresh token (status ${response.status})`);
+      // 4xx: Stack Auth rejected the refresh token -> the session is really over.
+      // 5xx: Stack Auth is having trouble -> transient, keep the session.
+      throw new TokenRefreshError(`Failed to refresh token (status ${response.status})`, {
+        sessionExpired: response.status >= 400 && response.status < 500,
+      });
     }
 
     let data;
@@ -305,7 +354,7 @@ export default function Home() {
     );
 
     if (!nextAccessToken) {
-      throw new TokenRefreshError('Refresh response did not include an access token');
+      throw new TokenRefreshError('Refresh response did not include an access token', { sessionExpired: true });
     }
 
     const resolvedRefreshToken = maybeNextRefreshToken || currentRefreshToken;
@@ -329,6 +378,28 @@ export default function Home() {
 
     return nextAccessToken;
   }, [authUserId, refreshToken]);
+
+  // Deduplicates concurrent refreshes (e.g. vocabulary + dictionary loaded in
+  // parallel right after the app is reopened with an expired access token).
+  const refreshAccessToken = useCallback(() => {
+    if (!refreshInFlight) {
+      refreshInFlight = performTokenRefresh().finally(() => {
+        refreshInFlight = null;
+      });
+    }
+    return refreshInFlight;
+  }, [performTokenRefresh]);
+
+  // Refreshes the access token if it is missing/expiring and a refresh token
+  // exists. Signs out only when the session is definitively gone.
+  const ensureFreshAccessToken = useCallback(async () => {
+    const currentAccessToken = tokenStore.accessToken || accessToken;
+    if (!tokenStore.refreshToken) return currentAccessToken;
+    if (currentAccessToken && !isJwtExpiringSoon(currentAccessToken, ACCESS_TOKEN_REFRESH_SKEW_SECONDS)) {
+      return currentAccessToken;
+    }
+    return refreshAccessToken();
+  }, [accessToken, refreshAccessToken]);
 
   const logoutDueToRefreshFailure = useCallback(async () => {
     setErrorMessage('');
@@ -396,7 +467,8 @@ export default function Home() {
   }, []);
 
   // Generic authenticated JSON request against the Neon REST API.
-  // Handles bearer auth, a single 400 -> token-refresh -> retry cycle,
+  // Handles bearer auth, proactive refresh of an expiring access token, a single
+  // 400/401 -> token-refresh -> retry cycle,
   // optional abort timeout and consistent error-message extraction.
   const apiRequest = useCallback(async (url, options = {}) => {
     const {
@@ -413,7 +485,17 @@ export default function Home() {
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...extraHeaders,
     };
-    const currentAccessToken = tokenStore.accessToken || accessToken;
+    let currentAccessToken = tokenStore.accessToken || accessToken;
+    if (allowRefresh) {
+      try {
+        currentAccessToken = await ensureFreshAccessToken();
+      } catch (refreshError) {
+        if (refreshError?.sessionExpired) {
+          await logoutDueToRefreshFailure();
+        }
+        throw refreshError;
+      }
+    }
     if (currentAccessToken) {
       headers.Authorization = `Bearer ${currentAccessToken}`;
     }
@@ -435,18 +517,20 @@ export default function Home() {
 
       if (timeoutId) clearTimeout(timeoutId);
 
-      if (response.status === 400 && allowRefresh) {
+      if (AUTH_FAILURE_STATUSES.has(response.status) && allowRefresh) {
         if (tokenStore.refreshToken) {
           try {
             await refreshAccessToken();
           } catch (refreshError) {
-            await logoutDueToRefreshFailure();
+            if (refreshError?.sessionExpired) {
+              await logoutDueToRefreshFailure();
+            }
             throw refreshError;
           }
           return apiRequest(url, { ...options, allowRefresh: false });
         }
         await logoutDueToRefreshFailure();
-        throw new TokenRefreshError('Refresh token missing for retry');
+        throw new TokenRefreshError('Refresh token missing for retry', { sessionExpired: true });
       }
 
       if (!response.ok) {
@@ -461,7 +545,7 @@ export default function Home() {
       }
       throw error;
     }
-  }, [accessToken, refreshAccessToken, logoutDueToRefreshFailure]);
+  }, [accessToken, refreshAccessToken, ensureFreshAccessToken, logoutDueToRefreshFailure]);
 
   const fetchVocabularyFromApi = useCallback(
     (allowRefresh = true) => apiRequest(VOCABULARY_URL, { allowRefresh }),
