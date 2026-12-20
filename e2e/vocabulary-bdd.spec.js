@@ -560,10 +560,39 @@ test.describe.serial('Automated checks from BDD scenarios', () => {
       await route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({}) });
     });
     await page.route(STACK_REFRESH_URL, async (route) => {
-      await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({}) });
+      await route.fulfill({
+        status: 401,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'REFRESH_TOKEN_NOT_FOUND_OR_EXPIRED', error: 'Refresh token expired' }),
+      });
     });
     await page.goto('/');
     await expect(page.getByTestId(TEST_IDS.signIn.submit)).toBeVisible({ timeout: 25_000 });
+    await context.close();
+  });
+
+  test('Transient refresh failure keeps the user signed in (mock)', async ({ baseURL }) => {
+    const context = await sharedBrowser.newContext({ baseURL });
+    const page = await context.newPage();
+    await page.addInitScript((tokens) => {
+      localStorage.setItem('AccessToken', tokens.accessToken);
+      localStorage.setItem('RefreshToken', tokens.refreshToken);
+      localStorage.setItem('AuthUserId', tokens.authUserId);
+      localStorage.setItem('stackAuthTokens', tokens.stackAuthTokens);
+    }, savedTokens);
+    let refreshCalls = 0;
+    await page.route(VOCABULARY_URL, async (route) => {
+      await route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ message: 'JWT token has expired' }) });
+    });
+    await page.route(STACK_REFRESH_URL, async (route) => {
+      refreshCalls += 1;
+      await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({}) });
+    });
+    await page.goto('/');
+    await expect.poll(() => refreshCalls, { timeout: 25_000 }).toBeGreaterThan(0);
+    await expect(page.getByTestId(TEST_IDS.menu.toggle)).toBeVisible();
+    await expect(page.getByTestId(TEST_IDS.signIn.submit)).not.toBeVisible();
+    expect(await page.evaluate(() => localStorage.getItem('RefreshToken'))).toBe(savedTokens.refreshToken);
     await context.close();
   });
 

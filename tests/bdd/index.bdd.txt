@@ -30,18 +30,36 @@ Scenario: Dictionary and words load from cache before API
   Then application first shows data from cache
   And then updates them with API response
 
-Scenario: 400 error on word load triggers token refresh and retry
-  Given vocabulary API request returned 400 and refresh token exists
+Scenario: Access token is refreshed before it expires
+  Given the stored access token expires within 60 seconds and refresh token exists
+  When any protected API request is about to be sent
+  Then application executes refreshAccessToken first
+  And sends the request with the new access token
+
+Scenario: 400/401 error on word load triggers token refresh and retry
+  Given vocabulary API request returned 400 or 401 and refresh token exists
   When fetchVocabularyFromApi is called with allowRefresh=true
-  Then application executes refreshAccessToken
+  Then application executes refreshAccessToken (one shared refresh for parallel requests)
   And retries vocabulary API request once
 
-Scenario: Logout is performed when refresh fails
-  Given refresh token is missing or refreshAccessToken failed with error
-  When any protected API request gets 400 and requires refresh
+Scenario: Logout is performed when the session is really over
+  Given refresh token is missing or Stack Auth rejected it with a 4xx response
+  When any protected API request gets 400/401 and requires refresh
   Then application clears auth/state/history
   And removes auth keys from localStorage
   And transitions user to unauthenticated state
+
+Scenario: Transient refresh failure keeps the user signed in
+  Given refresh request failed with a network error or a 5xx response
+  When any protected API request requires refresh
+  Then application shows the request error
+  And keeps auth tokens and the signed-in state
+
+Scenario: Tokens are synced from the Stack Auth session on startup
+  Given Stack Auth SDK has an active session cookie
+  When the app mounts
+  Then access and refresh tokens are taken from the SDK session
+  And saved to localStorage
 
 Scenario: Word filtering by selected dictionary
   Given words from multiple dictionaries are loaded
